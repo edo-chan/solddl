@@ -1,0 +1,29 @@
+{
+  "name": "evm-storage-ddl",
+  "version": "0.1.0",
+  "description": "Generate Solidity storage libraries from a small SQL/DDL subset.",
+  "license": "MIT",
+  "private": true,
+  "bin": {
+    "evm-storage-ddl": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "check": "npm run build && npm test",
+    "generate:example": "npm run build && node dist/cli.js generate examples/token-storage.sql --library TokenStorage --namespace example.token.v1 --out examples/TokenStorage.sol"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.9",
+    "solc": "^0.8.30",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  },
+  "overrides": {
+    "tmp": "^0.2.6"
+  }
+}
