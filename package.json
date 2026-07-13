@@ -1,0 +1,41 @@
+{
+  "name": "solddl",
+  "version": "0.1.0",
+  "description": "SQL-like DDL for Solidity storage layout code generation.",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/edo-chan/solddl.git"
+  },
+  "bugs": {
+    "url": "https://github.com/edo-chan/solddl/issues"
+  },
+  "homepage": "https://github.com/edo-chan/solddl#readme",
+  "bin": {
+    "solddl": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "crates",
+    "docs",
+    "examples",
+    "whitepaper",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json && cargo build",
+    "test": "vitest run && cargo test",
+    "check": "npm run build && npm test",
+    "generate:example": "npm run build && node dist/cli.js generate examples/swig-storage.sql --out examples/SwigStorage.sol"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.9",
+    "solc": "^0.8.30",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  },
+  "overrides": {
+    "tmp": "^0.2.6"
+  }
+}
