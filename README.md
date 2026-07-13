@@ -1,28 +1,50 @@
-# evm-storage-ddl
+# SolDDL
 
-`evm-storage-ddl` generates Solidity storage libraries from a small SQL/DDL subset.
+SolDDL generates Solidity storage libraries from a small SQL-like DDL for EVM
+storage layouts.
 
-The initial target is contract code that wants relational-looking storage declarations while still emitting explicit EVM storage primitives: named storage slots, structs, mappings, and typed accessors.
+The v0 target is deliberately narrow: declare a schema-level ERC-7201 storage
+namespace, define singleton or mapping-backed tables, and generate storage
+reference accessors. Business logic stays in the consuming contract.
+
+## Status
+
+This is an experimental prototype. It is useful for design review and generated
+Solidity experiments, but it is not production-safe for deployed upgradeable
+storage until manifest compatibility checks and release packaging are hardened.
+
+See [docs/solddl-v0.md](docs/solddl-v0.md) for the design rationale,
+storage semantics, compatibility rules, and open questions.
 
 ## Example
 
 ```sql
-CREATE TABLE balances (
-  account address PRIMARY KEY,
-  amount uint256 NOT NULL
+CREATE SCHEMA swig_storage
+WITH (
+  namespace = 'swig.wallet.v1',
+  storage_layout = 'erc7201'
 );
 
-CREATE TABLE allowances (
-  owner address,
-  spender address,
-  amount uint256 NOT NULL,
-  PRIMARY KEY (owner, spender)
+CREATE TABLE counters (
+  next_swig_id uint256 NOT NULL
 );
 
-CREATE TABLE metadata (
-  name string NOT NULL,
-  symbol string NOT NULL,
-  decimals uint8 NOT NULL
+CREATE TABLE swigs (
+  swig_id uint256 PRIMARY KEY,
+  exists bool NOT NULL,
+  created_by address NOT NULL,
+  created_at uint64 NOT NULL,
+  next_role_id uint32 NOT NULL
+);
+
+CREATE TABLE roles (
+  swig_id uint256,
+  role_id uint32,
+  exists bool NOT NULL,
+  authority address NOT NULL,
+  label string NULL,
+  created_at uint64 NOT NULL,
+  PRIMARY KEY (swig_id, role_id)
 );
 ```
 
@@ -30,54 +52,109 @@ Generate Solidity:
 
 ```bash
 npm run build
-node dist/cli.js generate examples/token-storage.sql \
-  --library TokenStorage \
-  --namespace example.token.v1 \
-  --out examples/TokenStorage.sol
+node dist/cli.js generate examples/swig-storage.sql --out examples/SwigStorage.sol
 ```
 
-The generated library uses one storage slot per table:
+The repository includes [examples/SwigStorage.sol](examples/SwigStorage.sol) as
+a checked-in sample of the generated output.
+
+Inspect the normalized manifest:
+
+```bash
+node dist/cli.js manifest examples/swig-storage.sql
+```
+
+The generated library is shaped like:
 
 ```solidity
-library TokenStorage {
-    bytes32 internal constant BALANCES_SLOT = keccak256("example.token.v1.balances");
-
-    struct BalancesRow {
-        uint256 amount;
+library SwigStorage {
+    /// @custom:storage-location erc7201:swig.wallet.v1
+    struct SwigStorageLayout {
+        Counters counters;
+        SwigsTable swigs;
+        RolesTable roles;
     }
 
-    struct BalancesTable {
-        mapping(address => BalancesRow) rows;
+    struct RolesRow {
+        bool exists;
+        address authority;
+        bool labelIsSet;
+        string label;
+        uint64 createdAt;
     }
 
-    function balances(address account) internal view returns (BalancesRow storage row) {
-        row = balancesTable().rows[account];
+    struct RolesTable {
+        mapping(uint256 => mapping(uint32 => RolesRow)) rows;
+    }
+
+    function roleRef(uint256 swigId, uint32 roleId)
+        internal
+        view
+        returns (RolesRow storage row)
+    {
+        row = layout().roles.rows[swigId][roleId];
     }
 }
 ```
 
-## DDL subset
+## DDL Subset
 
 Supported statements:
 
 ```sql
+CREATE SCHEMA schema_name
+WITH (
+  namespace = 'stable.storage.namespace',
+  storage_layout = 'erc7201'
+);
+
 CREATE TABLE table_name (
-  column_name evm_type [PRIMARY KEY] [NOT NULL],
-  PRIMARY KEY (column_name, ...)
-) WITH (slot = 'optional.explicit.slot');
+  key_column evm_type PRIMARY KEY,
+  exists bool NOT NULL,
+  value_column evm_type NULL,
+  other_column evm_type NOT NULL
+);
+
+CREATE TABLE compound_key_table (
+  key_a evm_type,
+  key_b evm_type,
+  exists bool NOT NULL,
+  value_column evm_type NOT NULL,
+  PRIMARY KEY (key_a, key_b)
+);
 ```
+
+Rules:
+
+- Exactly one `CREATE SCHEMA` is required.
+- `storage_layout` must be `erc7201`.
+- Table-level `WITH (...)` options are rejected in v0.
+- Every non-primary-key column must explicitly say `NULL` or `NOT NULL`.
+- Primary-key columns are implicitly not nullable.
+- Keyed tables must declare `exists bool NOT NULL` as the first non-primary-key column.
+- Nullable columns generate a `<field>IsSet` presence field immediately before the value.
+- Primary keys are restricted to fixed-size scalar Solidity types in v0.
 
 Supported column types:
 
-- Solidity/EVM primitives: `address`, `bool`, `uint`, `uint8` through `uint256`, `int`, `int8` through `int256`, `bytes`, `bytes1` through `bytes32`, `string`.
-- SQL-like aliases: `boolean` to `bool`, `text` and `varchar(n)` to `string`.
+- `address`
+- `bool`
+- `uint`, `uint8` through `uint256`
+- `int`, `int8` through `int256`
+- `bytes`, `bytes1` through `bytes32`
+- `string`
+- aliases: `boolean`, `text`, `varchar(n)`
 
-Primary-key behavior:
+## Architecture
 
-- A table with one primary key generates `mapping(key => Row)`.
-- A table with a compound primary key generates nested mappings in key order.
-- A table without a primary key generates a singleton storage record.
-- A table with only primary-key columns generates a `bool exists` sentinel field.
+The compiler core is Rust:
+
+- `sqlparser` parses SQL-like syntax.
+- A lowering pass rejects everything outside the v0 storage DSL.
+- The normalized schema can be emitted as a JSON manifest.
+- Solidity generation emits one ERC-7201 schema root and storage reference accessors.
+
+The npm CLI is a thin wrapper around the Rust core for this checkout.
 
 ## Development
 
@@ -87,6 +164,12 @@ npm run check
 npm run generate:example
 ```
 
-## Current boundaries
+`npm run check` runs:
 
-This is intentionally narrow. It does not yet generate CRUD helpers, events, Solidity tests, migration compatibility checks, or packed-storage optimizations. Those should be added behind explicit DDL features instead of inferred from broad SQL behavior.
+- TypeScript build for the npm wrapper
+- Vitest CLI/`solc` integration tests
+- Rust unit tests
+
+## License
+
+MIT

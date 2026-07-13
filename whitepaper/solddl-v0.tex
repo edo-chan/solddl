@@ -1,0 +1,274 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{longtable}
+\usepackage{booktabs}
+\usepackage{xcolor}
+
+\lstdefinestyle{code}{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  columns=fullflexible,
+  frame=single,
+  rulecolor=\color{black!20}
+}
+
+\lstset{style=code}
+
+\title{SolDDL v0: A SQL-like Declaration Language for Solidity Storage}
+\author{SolDDL}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Solidity storage layout is persistent program state. Once a contract is deployed,
+storage roots, field order, primary-key encoding, and nullability conventions
+become compatibility constraints. This paper describes \texttt{SolDDL} v0, a
+narrow SQL-like declaration language for generating Solidity storage
+libraries. The language uses familiar DDL syntax while deliberately avoiding
+relational database semantics. It lowers schemas into ERC-7201-style namespaced
+storage roots, singleton structs, mapping-backed tables, explicit row existence,
+and explicit nullable-field presence bits.
+\end{abstract}
+
+\section*{Status}
+
+This paper describes an experimental v0 prototype. The implementation is useful
+for design review and generated Solidity experiments, but it should not be used
+for production upgradeable storage until manifest compatibility checks, release
+packaging, and operational review workflows are hardened.
+
+\section{Motivation}
+
+Solidity developers often need relational-looking state:
+
+\begin{itemize}
+  \item a wallet has roles;
+  \item a role has actions;
+  \item an escrow has a beneficiary, amount, and release time;
+  \item a token has balances and allowances.
+\end{itemize}
+
+The EVM does not provide tables, indexes, or nullable values. It provides
+32-byte storage slots, mappings, arrays, structs, and default zero values.
+Therefore, the purpose of \texttt{SolDDL} is not to emulate SQL. The
+purpose is to provide a precise declaration layer that makes storage layout
+auditable and repeatable.
+
+\section{Design Principles}
+
+\begin{enumerate}
+  \item Storage layout is an ABI. A generated manifest should make changes
+  reviewable before deployment.
+  \item SQL syntax is only an authoring format. The semantic model is EVM
+  storage.
+  \item The compiler should generate storage references, not business logic.
+  \item Nullability and row existence must be explicit because EVM storage
+  defaults to zero.
+  \item The v0 language should prefer narrow, deterministic rules over broad SQL
+  compatibility.
+\end{enumerate}
+
+\section{Schema Root}
+
+Each input file declares exactly one schema:
+
+\begin{lstlisting}
+CREATE SCHEMA swig_storage
+WITH (
+  namespace = 'swig.wallet.v1',
+  storage_layout = 'erc7201'
+);
+\end{lstlisting}
+
+The schema name is used for generated Solidity identifiers. The namespace is
+the persistent storage identity. A suffix such as \texttt{v1} is not an ordinary
+software version. Bumping it creates a distinct empty storage namespace unless
+the contract also implements a migration.
+
+For \texttt{storage\_layout = 'erc7201'}, the root is derived from the ERC-7201
+formula:
+
+\begin{lstlisting}
+keccak256(abi.encode(uint256(keccak256(bytes(namespace))) - 1)) &
+    ~bytes32(uint256(0xff))
+\end{lstlisting}
+
+Code generation precomputes this value and emits a literal \texttt{bytes32}
+constant.
+
+\section{Tables as Storage}
+
+A table without a primary key is a singleton struct:
+
+\begin{lstlisting}
+CREATE TABLE counters (
+  next_swig_id uint256 NOT NULL
+);
+\end{lstlisting}
+
+\begin{lstlisting}
+struct Counters {
+    uint256 nextSwigId;
+}
+\end{lstlisting}
+
+A table with a primary key is a mapping-backed table:
+
+\begin{lstlisting}
+CREATE TABLE roles (
+  swig_id uint256,
+  role_id uint32,
+  exists bool NOT NULL,
+  authority address NOT NULL,
+  label string NULL,
+  created_at uint64 NOT NULL,
+  PRIMARY KEY (swig_id, role_id)
+);
+\end{lstlisting}
+
+\begin{lstlisting}
+struct RolesRow {
+    bool exists;
+    address authority;
+    bool labelIsSet;
+    string label;
+    uint64 createdAt;
+}
+
+struct RolesTable {
+    mapping(uint256 => mapping(uint32 => RolesRow)) rows;
+}
+\end{lstlisting}
+
+Primary-key columns form the mapping path and are not duplicated inside the row
+struct.
+
+\section{Existence}
+
+EVM storage returns zero values for unwritten state. A row with all zero fields
+cannot be distinguished from a missing row unless existence is explicit.
+
+For v0, every keyed table must declare:
+
+\begin{lstlisting}
+exists bool NOT NULL
+\end{lstlisting}
+
+as the first non-primary-key column. The compiler reserves the name
+\texttt{exists}, validates its type and position, and emits it as ordinary
+storage. Consuming contract logic is responsible for setting and clearing it.
+
+\section{Nullability}
+
+Solidity value types are not nullable. A nullable DDL field therefore lowers to
+a presence bit plus the value:
+
+\begin{lstlisting}
+label string NULL
+\end{lstlisting}
+
+\begin{lstlisting}
+bool labelIsSet;
+string label;
+\end{lstlisting}
+
+The compiler requires every non-primary-key column to say \texttt{NULL} or
+\texttt{NOT NULL}. Primary keys are implicitly not nullable.
+
+\section{Primary Keys}
+
+The v0 primary-key type set is narrower than Solidity's full mapping-key set.
+It allows only fixed-size scalar keys:
+
+\begin{itemize}
+  \item \texttt{address}
+  \item \texttt{bool}
+  \item \texttt{uint}, \texttt{uint8} through \texttt{uint256}
+  \item \texttt{int}, \texttt{int8} through \texttt{int256}
+  \item \texttt{bytes1} through \texttt{bytes32}
+\end{itemize}
+
+Dynamic types such as \texttt{string} and \texttt{bytes} are allowed as row
+fields but excluded from v0 primary keys. Hash-based composite keys may be
+considered later; v0 uses nested mappings because they are explicit and
+Solidity-native.
+
+\section{Generated API Surface}
+
+The generated library exposes a root layout accessor and storage-reference
+accessors:
+
+\begin{lstlisting}
+function layout() internal pure returns (SwigStorageLayout storage $) {
+    bytes32 slot = SWIG_STORAGE_LOCATION;
+    assembly {
+        $.slot := slot
+    }
+}
+
+function roleRef(uint256 swigId, uint32 roleId)
+    internal
+    view
+    returns (RolesRow storage row)
+{
+    row = layout().roles.rows[swigId][roleId];
+}
+\end{lstlisting}
+
+The compiler does not generate getters, setters, authorization checks, events,
+or lifecycle transitions.
+
+\section{Compiler Pipeline}
+
+The v0 compiler has four stages:
+
+\begin{enumerate}
+  \item Parse SQL-like syntax with Rust \texttt{sqlparser}.
+  \item Lower the broad SQL AST into the narrow EVM storage AST.
+  \item Validate v0 semantic rules.
+  \item Emit a manifest and Solidity storage library.
+\end{enumerate}
+
+The Rust core is the source of truth. Package-level wrappers may exist for npm
+distribution, but they should not reimplement parser or code-generation
+semantics.
+
+\section{Compatibility}
+
+Storage layout changes are compatibility-sensitive. Table order, field order,
+types, primary-key order, nullability, and namespace all affect deployed state.
+
+\begin{longtable}{@{}ll@{}}
+\toprule
+Change & Compatibility \\
+\midrule
+Changing namespace & Unsafe \\
+Changing storage layout strategy & Unsafe \\
+Renaming a table or field & Unsafe \\
+Changing table declaration order & Unsafe under schema-root layout \\
+Reordering row fields & Unsafe \\
+Changing a column type & Unsafe \\
+Changing primary-key columns or order & Unsafe \\
+Removing a field & Unsafe \\
+Appending a table after all existing tables & Potentially safe \\
+Appending a field at the end of a row & Potentially safe \\
+\bottomrule
+\end{longtable}
+
+A production-ready workflow should compare old and new manifests before
+generation and require explicit acknowledgement for unsafe changes.
+
+\section{Conclusion}
+
+\texttt{SolDDL} v0 treats storage layout as a compiler target rather
+than a convenience string template. By keeping the language small, explicit, and
+grounded in EVM storage semantics, it gives Solidity projects a reviewable way
+to declare persistent state without hiding business logic in generated code.
+
+\end{document}
